@@ -481,51 +481,41 @@ async def mark_attendance_qr(
         raise HTTPException(status_code=404, detail="Subject not found")
 
     # -------------------------------------------------------------------------
-    # Registered Attendance Device Proof (WebAuthn) - Required for QR attendance
+    # Registered Attendance Device Proof (WebAuthn)
     # -------------------------------------------------------------------------
     from app.services import attendance_device_service
 
-    if not payload.webauthn_credential:
-        active_cred = await attendance_device_service.get_active_credential(db, user_id)
-        if active_cred or (
-            user_doc.get("webauthn_credentials")
-            and len(user_doc["webauthn_credentials"]) > 0
-        ):
-            raise HTTPException(
-                status_code=400, detail="Biometric authentication required"
+    if payload.webauthn_credential:
+        origin = request.headers.get("origin")
+        rp_id = get_rp_id(origin)
+        try:
+            credential_model = parse_authentication_credential_json(
+                payload.webauthn_credential
             )
-        raise HTTPException(
-            status_code=403,
-            detail=(
-                "Registered attendance device required for QR attendance. "
-                "Please register your device to continue."
-            ),
-        )
-
-    origin = request.headers.get("origin")
-    rp_id = get_rp_id(origin)
-    try:
-        credential_model = parse_authentication_credential_json(
-            payload.webauthn_credential
-        )
-        if not await attendance_device_service.is_registry_active(
-            db, user_id, credential_model.id
-        ):
+            if not await attendance_device_service.is_registry_active(
+                db, user_id, credential_model.id
+            ):
+                raise HTTPException(
+                    status_code=403,
+                    detail=(
+                        "Registered attendance device is inactive or revoked. "
+                        "Please re-register your device."
+                    ),
+                )
+            # Pass the full user_doc, which has _id and webauthn_credentials
+            await verify_auth_response(user_doc, credential_model, origin, rp_id)
+        except HTTPException:
+            raise
+        except Exception as e:
             raise HTTPException(
-                status_code=403,
-                detail=(
-                    "Registered attendance device is inactive or revoked. "
-                    "Please re-register your device."
-                ),
+                status_code=400, detail=f"Biometric verification failed: {str(e)}"
             )
-        # Pass the full user_doc, which has _id and webauthn_credentials
-        await verify_auth_response(user_doc, credential_model, origin, rp_id)
-    except HTTPException:
-        raise
-    except Exception as e:
-        raise HTTPException(
-            status_code=400, detail=f"Biometric verification failed: {str(e)}"
-        )
+    elif (
+        user_doc.get("webauthn_credentials")
+        and len(user_doc["webauthn_credentials"]) > 0
+    ):
+        # If user has registered biometrics, they MUST use them.
+        raise HTTPException(status_code=400, detail="Biometric authentication required")
 
     # 2. Geofencing Check
     is_proxy_suspected = False

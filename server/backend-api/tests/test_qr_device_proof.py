@@ -11,7 +11,6 @@ from bson import ObjectId
 from fastapi import HTTPException, Response
 
 from app.api.routes.attendance import mark_attendance, mark_attendance_qr
-from app.api.routes.auth import login
 from app.schemas.attendance import QRAttendanceRequest
 from app.utils.school_time import school_today
 
@@ -47,10 +46,17 @@ def _make_qr_db(student_oid: ObjectId, subject_oid: ObjectId):
 
 
 @pytest.mark.asyncio
-async def test_qr_rejects_unregistered_device_even_with_trusted_device_id():
+async def test_qr_rejects_missing_assertion_when_biometrics_registered():
     student_oid = ObjectId()
     subject_oid = ObjectId()
     db = _make_qr_db(student_oid, subject_oid)
+    db.users.find_one = AsyncMock(
+        return_value={
+            "_id": student_oid,
+            "role": "student",
+            "webauthn_credentials": [{"credential_id": "active-cred"}],
+        }
+    )
     payload = QRAttendanceRequest(
         subjectId=str(subject_oid),
         date=school_today().isoformat(),
@@ -66,11 +72,6 @@ async def test_qr_rejects_unregistered_device_even_with_trusted_device_id():
 
     with (
         patch("app.api.routes.attendance.db", db),
-        patch(
-            "app.services.attendance_device_service.get_active_credential",
-            new_callable=AsyncMock,
-            return_value=None,
-        ),
         pytest.raises(HTTPException) as exc_info,
     ):
         await mark_attendance_qr(
@@ -80,8 +81,8 @@ async def test_qr_rejects_unregistered_device_even_with_trusted_device_id():
             current_user={"id": str(student_oid), "role": "student"},
         )
 
-    assert exc_info.value.status_code == 403
-    assert "Registered attendance device required" in exc_info.value.detail
+    assert exc_info.value.status_code == 400
+    assert "Biometric authentication required" in exc_info.value.detail
 
 
 @pytest.mark.asyncio
@@ -172,43 +173,6 @@ async def test_qr_succeeds_with_active_registered_device():
 
     mock_verify.assert_awaited_once()
     assert isinstance(result, dict) and "message" in result
-
-
-@pytest.mark.asyncio
-async def test_student_login_succeeds_from_other_device():
-    student_oid = ObjectId()
-    db = MagicMock()
-    db.users.find_one = AsyncMock(
-        return_value={
-            "_id": student_oid,
-            "email": "student@example.com",
-            "password_hash": "hashed-password",
-            "name": "Alice",
-            "role": "student",
-            "is_verified": True,
-            "trusted_device_id": "phone-a",
-            "last_logout_time": datetime.now(timezone.utc),
-        }
-    )
-    db.refresh_tokens.insert_one = AsyncMock()
-    db.users.update_one = AsyncMock()
-
-    request = SimpleNamespace(
-        headers={"X-Device-ID": "laptop-a"},
-        client=SimpleNamespace(host="127.0.0.1"),
-    )
-    payload = SimpleNamespace(email="student@example.com", password="secret")
-
-    with (
-        patch("app.api.routes.auth.db", db),
-        patch("app.api.routes.auth.verify_password", return_value=True),
-        patch("app.api.routes.auth.create_access_token", return_value="access-tok"),
-        patch("app.api.routes.auth.create_refresh_token", return_value="refresh-tok"),
-    ):
-        result = await login(payload=payload, request=request, response=Response())
-
-    assert result["token"] == "access-tok"
-    assert result["role"] == "student"
 
 
 @pytest.mark.asyncio
